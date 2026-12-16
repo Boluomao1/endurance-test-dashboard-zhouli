@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>耐久测试 · 工单管理</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="workorders">
+ <aside>
+  <div class="brand"><b>云象</b><small>耐久测试监控</small></div>
+  <a class="nav" href="./">▤　车队总览</a>
+  <a class="nav" href="records">◷　人工记录</a>
+  <a class="nav" href="daily-clean">✓　每日清洁</a>
+  <a class="nav" href="workorders">⚑　工单管理</a>
+  <a class="nav" href="manage">＋　车辆管理</a>
+  <a class="nav" href="catalog">☰　测试项目</a>
+  <div class="aside-bottom"><span class="dot"></span>耐久测试监控<br><small>软件问题工单管理</small></div>
+ </aside>
+ <main>
+  <header class="page">
+   <div>
+    <div class="eyebrow">ENDURANCE TEST · WORK ORDERS</div>
+    <h1>工单管理</h1>
+    <p class="sub">从看板上报给研发的软件问题工单；可查看详情与时间线，尚未派发时可以派单给研发同学。</p>
+   </div>
+   <div class="clock" id="clock"></div>
+  </header>
+  <div class="toolbar">
+   <div><label class="field">车辆</label><select id="wo-filter-vehicle"></select></div>
+   <div><a class="btn" href="vehicle">去车辆详情上报 →</a></div>
+  </div>
+  <div id="wo-detail"></div>
+  <div id="wo-list"></div>
+ </main>
+ <script src="app.js"></script>
+</body>
+</html>

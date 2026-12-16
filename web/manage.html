@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>耐久测试 · 车辆管理</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="manage">
+ <aside>
+  <div class="brand"><b>云象</b><small>耐久测试监控</small></div>
+  <a class="nav" href="./">▤　车队总览</a>
+  <a class="nav" href="records">◷　人工记录</a>
+  <a class="nav" href="daily-clean">✓　每日清洁</a>
+  <a class="nav" href="workorders">⚑　工单管理</a>
+  <a class="nav" href="manage">＋　车辆管理</a>
+  <a class="nav" href="catalog">☰　测试项目</a>
+  <div class="aside-bottom"><span class="dot"></span>耐久测试监控<br><small>只统计已登记车辆</small></div>
+ </aside>
+ <main>
+  <header class="page">
+   <div>
+    <div class="eyebrow">ENDURANCE TEST · VEHICLES</div>
+    <h1>车辆管理</h1>
+    <p class="sub">只有这里登记过的车才会出现在耐久进度里；生产车不会自动纳入。</p>
+   </div>
+   <div class="clock" id="clock"></div>
+  </header>
+  <div class="panel" style="margin-bottom:22px">
+   <div class="group-title"><h2 id="v-form-title">登记耐久测试车辆</h2><span>车号与遥测库中的 vehicle 一致</span></div>
+   <form id="v-form">
+    <div class="form-grid">
+     <div><label class="field">车号（必填）</label><input id="v-sn" placeholder="例如 884" required></div>
+     <div><label class="field">车型</label><input id="v-model" placeholder="T3P / T5 / T2 …"></div>
+     <div><label class="field">设备 IP</label><input id="v-ip" placeholder="10.200.x.x（选填）"></div>
+     <div><label class="field">开始日期（从这里起算累计）</label><input type="date" id="v-start"></div>
+     <div class="wide"><label class="field">备注</label><input id="v-note" placeholder="测试地点、负责人、改装说明等"></div>
+    </div>
+    <div class="dialog-actions" style="justify-content:flex-start">
+     <button type="submit" class="primary">保存</button>
+     <button type="button" id="v-cancel" style="display:none">取消编辑</button>
+    </div>
+   </form>
+  </div>
+  <div class="section-title"><h2>已登记车辆</h2></div>
+  <div class="panel">
+   <table><thead><tr><th>车号</th><th>车型</th><th>IP</th><th>开始日期</th><th>备注</th><th>更新时间</th><th></th></tr></thead>
+    <tbody id="manage-rows"></tbody></table>
+  </div>
+ </main>
+ <script src="app.js"></script>
+</body>
+</html>

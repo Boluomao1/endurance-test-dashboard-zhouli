@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>耐久测试监控</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="overview">
+ <aside>
+  <div class="brand"><b>云象</b><small>耐久测试监控</small></div>
+  <a class="nav" href="./">▤　车队总览</a>
+  <a class="nav" href="records">◷　人工记录</a>
+  <a class="nav" href="daily-clean">✓　每日清洁</a>
+  <a class="nav" href="workorders">⚑　工单管理</a>
+  <a class="nav" href="manage">＋　车辆管理</a>
+  <a class="nav" href="catalog">☰　测试项目</a>
+  <div class="aside-bottom"><span class="dot"></span>耐久测试监控<br><small>只统计已登记车辆</small></div>
+ </aside>
+ <main>
+  <header class="page">
+   <div>
+    <div class="eyebrow">ENDURANCE TEST · 100 天等效</div>
+    <h1>耐久测试进度</h1>
+    <p class="sub" id="db-note">正在读取遥测库…</p>
+   </div>
+   <div class="clock" id="clock"></div>
+  </header>
+  <section class="kpis" id="kpis" aria-label="总览指标"></section>
+  <div class="section-title"><h2>耐久测试车辆 <span id="error" class="muted"></span></h2>
+   <div class="fleet-tools">
+    <label for="model-filter" class="muted">车型</label>
+    <select id="model-filter" aria-label="按车型筛选"></select>
+    <span id="fleet-count" class="muted"></span>
+    <a class="btn" href="manage">管理车辆</a>
+   </div></div>
+  <section class="grid" id="fleet" aria-label="车辆列表"></section>
+ </main>
+ <script src="app.js"></script>
+</body>
+</html>

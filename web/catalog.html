@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>耐久测试 · 测试项目</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="catalog">
+ <aside>
+  <div class="brand"><b>云象</b><small>耐久测试监控</small></div>
+  <a class="nav" href="./">▤　车队总览</a>
+  <a class="nav" href="records">◷　人工记录</a>
+  <a class="nav" href="daily-clean">✓　每日清洁</a>
+  <a class="nav" href="workorders">⚑　工单管理</a>
+  <a class="nav" href="manage">＋　车辆管理</a>
+  <a class="nav" href="catalog">☰　测试项目</a>
+  <div class="aside-bottom"><span class="dot"></span>耐久测试监控<br><small>来源：耐久测试大块-测试项汇总.xlsx</small></div>
+ </aside>
+ <main>
+  <header class="page">
+   <div>
+    <div class="eyebrow">ENDURANCE TEST · CATALOG</div>
+    <h1>测试项目与监测口径</h1>
+    <p class="sub">43 项，来自《耐久测试大块-测试项汇总.xlsx》；「加水管到位」已并入对桩。</p>
+   </div>
+   <div class="clock" id="clock"></div>
+  </header>
+  <div class="legend">
+   <span><b>实测</b> 直接来自机器人遥测</span>
+   <span><b>估算</b> 由实测值按固定口径折算</span>
+   <span><b>人工</b> 按人工记录判定</span>
+  </div>
+  <div id="catalog-groups"></div>
+ </main>
+ <script src="app.js"></script>
+</body>
+</html>

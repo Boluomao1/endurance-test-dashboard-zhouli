@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>耐久测试 · 车辆详情</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="vehicle">
+ <aside>
+  <div class="brand"><b>云象</b><small>耐久测试监控</small></div>
+  <a class="nav" href="./">▤　车队总览</a>
+  <a class="nav" href="records">◷　人工记录</a>
+  <a class="nav" href="daily-clean">✓　每日清洁</a>
+  <a class="nav" href="workorders">⚑　工单管理</a>
+  <a class="nav" href="manage">＋　车辆管理</a>
+  <a class="nav" href="catalog">☰　测试项目</a>
+  <div class="aside-bottom"><span class="dot"></span>耐久测试监控<br><small>只统计已登记车辆</small></div>
+ </aside>
+ <main>
+  <header class="page">
+   <div>
+    <div class="eyebrow">ENDURANCE TEST · VEHICLE</div>
+    <h1 id="title">车辆详情</h1>
+    <p class="sub" id="sub"></p>
+   </div>
+   <div class="actions" id="vehicle-actions"></div>
+  </header>
+  <section class="vehicle-summary" id="summary"></section>
+  <div class="legend" id="legend"></div>
+  <div id="no-data"></div>
+  <div id="reminders"></div>
+  <div id="daily-hours"></div>
+  <div id="gantt"></div>
+  <div id="groups"></div>
+ </main>
+ <script src="app.js"></script>
+</body>
+</html>
