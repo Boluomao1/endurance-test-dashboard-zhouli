@@ -1,0 +1,736 @@
+diff --git a/app/collector.py b/app/collector.py
+--- a/app/collector.py
++++ b/app/collector.py
+@@ -215,14 +215,11 @@
+                 if not m["task_id"]:
+                     continue
+                 latest = max(latest, m["start_ms"])
+-                if self.store.add_task_run(m["task_id"], sn, m["start_ms"],
+-                                           m["end_ms"], m["seconds"],
+-                                           m["area"], m["water_times"]):
++                sync_result = self.store.sync_task_run(
++                    m["task_id"], sn, m["start_ms"], m["end_ms"],
++                    m["seconds"], m["area"], m["water_times"])
++                if sync_result == "inserted":
+                     day = datetime.fromtimestamp(m["start_ms"] / 1000.0, CST).date().isoformat()
+-                    self.store.add_daily(sn, day, {
+-                        "task_hours": m["seconds"] / 3600.0,
+-                        "task_count": 1,
+-                    })
+                     if m.get("water_used_l"):
+                         counters["water_used_l"] += m["water_used_l"]
+                         self.store.add_daily(sn, day,
+@@ -258,14 +255,20 @@
+                         self.store.merge_daily(sn, day, {},
+                                                {"sewage_level_min_pct": m.get("sewage_start_pct")},
+                                                {"sewage_level_max_pct": m.get("sewage_end_pct")})
+-                    counters["task_seconds"] += m["seconds"]
+-                    counters["task_count"] += 1
+-                    counters["task_area"] += m["area"]
+-                    counters["last_task_ts"] = max(
+-                        counters.get("last_task_ts") or 0, m["end_ms"] // 1000)
+             cursors["task_ms"] = latest
+         except Exception as exc:
+             errors.append(f"任务报告：{self._friendly(exc)}")
++
++        # Always rebuild task-derived aggregates from the stored final task
++        # rows.  A task report may grow after its first collection (for example
++        # after a replenishment interruption), so incrementing counters on
++        # first insert only would permanently keep the partial version.
++        self.store.rebuild_task_daily(sn)
++        task_totals = self.store.task_totals(sn)
++        counters["task_seconds"] = task_totals["task_seconds"]
++        counters["task_count"] = task_totals["task_count"]
++        counters["task_area"] = task_totals["task_area"]
++        counters["last_task_ts"] = task_totals["last_task_ts"]
+ 
+         # 2) mcmesg: real actuator start/stop transitions
+         mc_ts = cursors.get("mc_ts") or start_ts
+diff --git a/app/metrics.py b/app/metrics.py
+--- a/app/metrics.py
++++ b/app/metrics.py
+@@ -320,6 +320,22 @@
+     }
+ 
+ 
++def runtime_is_stale(task_daily, runtime_daily):
++    """True when task days exist beyond the latest history-runtime day.
++
++    This is only a short source-health hint for the daily table; it is not a
++    substitute for checking the upstream AGV dashboard collector.
++    """
++    task_days = [row.get("day") for row in (task_daily or []) if row.get("day")]
++    if not task_days:
++        return False
++    runtime_days = [row.get("day") for row in (runtime_daily or [])
++                    if row.get("day")]
++    if not runtime_days:
++        return True
++    return max(runtime_days) < max(task_days)
++
++
+ def build_vehicle(catalog, vehicle, counters, latest, counts, daily=None):
+     groups = []
+     all_pct = []
+diff --git a/app/server.py b/app/server.py
+--- a/app/server.py
++++ b/app/server.py
+@@ -111,10 +111,14 @@
+     detail = metrics.build_vehicle(CATALOG, vehicle, counters, latest, counts, daily)
+     detail["today"] = today
+     detail["daily"] = daily
+-    detail["daily_recent"] = store.daily_days(sn, 7)
+-    detail["task_daily"] = store.task_daily(sn)
+-    detail["runtime_daily"] = history.daily_runtime(
+-        sn, vehicle.get("start_date", ""))
++    # Return the complete daily history: limiting this to the last 7 rows made
++    # older dates show "—" for the log-derived 实际清洁 even when data existed.
++    detail["daily_recent"] = store.daily_days(sn)
++    task_daily = store.task_daily(sn)
++    runtime_daily = history.daily_runtime(sn, vehicle.get("start_date", ""))
++    detail["task_daily"] = task_daily
++    detail["runtime_daily"] = runtime_daily
++    detail["runtime_stale"] = metrics.runtime_is_stale(task_daily, runtime_daily)
+     detail["reminders"] = store.list_photo_reminders(sn)
+     detail["photo_item_count"] = len(PHOTO_ITEM_CODES)
+     detail["refreshed_at"] = now_iso()
+diff --git a/app/store.py b/app/store.py
+--- a/app/store.py
++++ b/app/store.py
+@@ -511,16 +511,51 @@
+         return now
+ 
+     def add_task_run(self, task_id, sn, start_ts, end_ts, seconds, area, water_times):
+-        now = datetime.now(CST).isoformat(timespec="seconds")
+-        with self.lock:
+-            cur = self.conn.execute(
+-                """INSERT OR IGNORE INTO task_runs(task_id, sn, start_ts, end_ts,
+-                       seconds, area, water_times, created_at)
+-                   VALUES(?,?,?,?,?,?,?,?)""",
+-                (str(task_id), sn, int(start_ts), int(end_ts), float(seconds),
+-                 float(area), int(water_times), now))
+-            self.conn.commit()
+-        return cur.rowcount > 0
++        """Insert a task only if it is new.
++
++        Kept for callers that only need the legacy "was it inserted?" answer.
++        The collector uses sync_task_run() so an existing task can be refreshed.
++        """
++        return self.sync_task_run(
++            task_id, sn, start_ts, end_ts, seconds, area, water_times
++        ) == "inserted"
++
++    def sync_task_run(self, task_id, sn, start_ts, end_ts, seconds, area, water_times):
++        """Insert a new task or replace an existing task's latest report.
++
++        Returns one of: inserted, updated, unchanged, ignored.
++        A task_id belongs to one vehicle.  If another vehicle uses the same id,
++        ignore it instead of moving the task or creating a duplicate row.
++        """
++        now = datetime.now(CST).isoformat(timespec="seconds")
++        task_id = str(task_id)
++        values = (int(start_ts), int(end_ts), float(seconds),
++                  float(area), int(water_times))
++        with self.lock:
++            row = self.conn.execute(
++                "SELECT sn, start_ts, end_ts, seconds, area, water_times "
++                "FROM task_runs WHERE task_id=?", (task_id,)).fetchone()
++            if row is None:
++                self.conn.execute(
++                    """INSERT INTO task_runs(task_id, sn, start_ts, end_ts,
++                           seconds, area, water_times, created_at)
++                       VALUES(?,?,?,?,?,?,?,?)""",
++                    (task_id, sn, *values, now))
++                self.conn.commit()
++                return "inserted"
++            if row["sn"] != sn:
++                return "ignored"
++            old = (int(row["start_ts"]), int(row["end_ts"]),
++                   float(row["seconds"]), float(row["area"]),
++                   int(row["water_times"]))
++            if old == values:
++                return "unchanged"
++            self.conn.execute(
++                """UPDATE task_runs SET start_ts=?, end_ts=?, seconds=?,
++                       area=?, water_times=? WHERE task_id=?""",
++                (*values, task_id))
++            self.conn.commit()
++            return "updated"
+ 
+     def add_daily(self, sn, day, deltas):
+         with self.lock:
+@@ -582,11 +617,20 @@
+         except json.JSONDecodeError:
+             return {}
+ 
+-    def daily_days(self, sn, limit=14):
+-        with self.lock:
+-            rows = self.conn.execute(
+-                "SELECT day, counters FROM daily WHERE sn=? ORDER BY day DESC LIMIT ?",
+-                (sn, limit)).fetchall()
++    def daily_days(self, sn, limit=None):
++        """Daily rows for a vehicle, newest first.
++
++        limit=None returns the complete stored history.  The vehicle page uses
++        this so that "实际清洁" is not hidden for dates older than the last 7
++        rows.
++        """
++        sql = "SELECT day, counters FROM daily WHERE sn=? ORDER BY day DESC"
++        args = [sn]
++        if limit is not None:
++            sql += " LIMIT ?"
++            args.append(int(limit))
++        with self.lock:
++            rows = self.conn.execute(sql, args).fetchall()
+         out = []
+         for day, payload in rows:
+             try:
+@@ -617,6 +661,91 @@
+                 (float(seconds), float(area), int(water_times), str(task_id)))
+             self.conn.commit()
+ 
++    def rebuild_task_daily(self, sn):
++        """Recompute task-derived fields in `daily` from final task_runs.
++
++        Other daily fields (actual cleaning, level counters, charge counts, ...)
++        are preserved.  task_seconds / task_water_times / task_area are only
++        refreshed when those keys already exist on the old deployment.
++        """
++        task_keys = ("task_count", "task_hours", "task_seconds",
++                     "task_water_times", "task_area")
++        with self.lock:
++            rows = self.conn.execute(
++                "SELECT start_ts, seconds, area, water_times FROM task_runs "
++                "WHERE sn=?", (sn,)).fetchall()
++            by_day = {}
++            for row in rows:
++                day = datetime.fromtimestamp(
++                    int(row["start_ts"]) / 1000.0, CST).date().isoformat()
++                agg = by_day.setdefault(day, {
++                    "count": 0, "seconds": 0.0, "area": 0.0, "water": 0})
++                agg["count"] += 1
++                agg["seconds"] += float(row["seconds"] or 0)
++                agg["area"] += float(row["area"] or 0)
++                agg["water"] += int(row["water_times"] or 0)
++
++            existing = {}
++            for row in self.conn.execute(
++                    "SELECT day, counters FROM daily WHERE sn=?", (sn,)).fetchall():
++                try:
++                    existing[row["day"]] = json.loads(row["counters"] or "{}")
++                except json.JSONDecodeError:
++                    existing[row["day"]] = {}
++
++            days = set(by_day)
++            days.update(day for day, data in existing.items()
++                        if any(key in data for key in task_keys))
++            for day in sorted(days):
++                data = dict(existing.get(day) or {})
++                agg = by_day.get(day)
++                if agg:
++                    data["task_count"] = agg["count"]
++                    data["task_hours"] = round(agg["seconds"] / 3600.0, 4)
++                    if "task_seconds" in data:
++                        data["task_seconds"] = round(agg["seconds"], 4)
++                    if "task_water_times" in data:
++                        data["task_water_times"] = agg["water"]
++                    if "task_area" in data:
++                        data["task_area"] = round(agg["area"], 4)
++                else:
++                    data.pop("task_count", None)
++                    data.pop("task_hours", None)
++                    for key in ("task_seconds", "task_water_times", "task_area"):
++                        if key in data:
++                            data[key] = 0
++                self.conn.execute(
++                    """INSERT INTO daily(sn, day, counters) VALUES(?,?,?)
++                       ON CONFLICT(sn, day) DO UPDATE SET counters=excluded.counters""",
++                    (sn, day, json.dumps(data, ensure_ascii=False)))
++            self.conn.commit()
++
++    def task_totals(self, sn):
++        """Aggregate final task_runs for the top-level task counters."""
++        with self.lock:
++            row = self.conn.execute(
++                "SELECT count(*), coalesce(sum(seconds), 0), "
++                "coalesce(sum(area), 0), max(end_ts) "
++                "FROM task_runs WHERE sn=?", (sn,)).fetchone()
++        count = int(row[0] or 0)
++        seconds = float(row[1] or 0)
++        area = float(row[2] or 0)
++        last_end = row[3]
++        with self.lock:
++            start_rows = self.conn.execute(
++                "SELECT start_ts FROM task_runs WHERE sn=?", (sn,)).fetchall()
++        run_days = len({
++            datetime.fromtimestamp(int(r[0]) / 1000.0, CST).date()
++            for r in start_rows})
++        return {
++            "task_count": count,
++            "task_seconds": seconds,
++            "task_area": area,
++            "task_hours": round(seconds / 3600.0, 3),
++            "run_days": run_days,
++            "last_task_ts": (int(last_end) // 1000) if last_end else None,
++        }
++
+     def task_daily(self, sn):
+         """Daily task counts: cleaned seconds and wall-clock seconds."""
+         with self.lock:
+@@ -626,12 +755,16 @@
+         days = {}
+         for start_ms, end_ms, seconds in rows:
+             day = datetime.fromtimestamp(start_ms / 1000.0, CST).date().isoformat()
++            end_day = datetime.fromtimestamp(end_ms / 1000.0, CST).date().isoformat()
+             item = days.setdefault(day, {"day": day, "tasks": 0,
+                                          "cleaned_seconds": 0.0,
+-                                         "wall_seconds": 0.0})
++                                         "wall_seconds": 0.0,
++                                         "cross_day": False})
+             item["tasks"] += 1
+             item["cleaned_seconds"] += float(seconds or 0)
+             item["wall_seconds"] += max(0.0, (end_ms - start_ms) / 1000.0)
++            if end_day != day:
++                item["cross_day"] = True
+         return sorted(days.values(), key=lambda x: x["day"], reverse=True)
+ 
+     def tasks_for_day(self, sn, day):
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -40,6 +40,16 @@
+ - 增量游标：`task_ms`、`mc_ts`、`odo_ts`、`msg_ts`，以及执行机构上一状态和上一里程位姿
+ - 只读：只 SSH 读日志、只 GET 62004，不执行任何写操作
+ - 状态：`GET /api/collector`，手动触发 `POST /api/collect`
++
++任务报告可能在第一次采集时还是中间状态，任务回站换水/充电后会继续跑，最终 `cleaned_time` 变大。采集器现在按 `task_id` 更新已有任务，并用最终 `task_runs` 重算当天和累计任务时长。升级后先在备份好的数据库上执行一次历史修正：
++
++```bash
++sudo -u agv env ENDURANCE_DATA_DIR=/opt/endurance-test/data \
++  /usr/bin/python3 /opt/endurance-test/app/tools/rebuild_task_history.py
++# 也可只处理指定车辆：--sn 892 --sn 891
++```
++
++日表的“实际清洁”现在返回全部历史日期，不再只给最近 7 条。若任务日期晚于 AGV 历史库最后一天，运行时间旁会显示简短的“AGV历史库未同步”；跨夜任务按开始日归集，并在对应日期旁显示“跨夜”标记。
+ 
+ ## 3. 快速启动（本机）
+ 
+diff --git a/web/app.js b/web/app.js
+--- a/web/app.js
++++ b/web/app.js
+@@ -450,19 +450,20 @@
+     (data.task_daily || []).forEach(d => {
+       map.set(d.day, { day: d.day, tasks: d.tasks,
+                        cleaned: d.cleaned_seconds, wall: d.wall_seconds,
+-                       runtime: null });
++                       crossDay: !!d.cross_day, runtime: null });
+     });
+     (data.daily_recent || []).forEach(d => {
+       if (d.counters && d.counters.clean_hours !== undefined) {
+         const row = map.get(d.day) || { day: d.day, tasks: null, cleaned: null,
+-                                        wall: null, runtime: null };
++                                        wall: null, crossDay: false, runtime: null };
+         row.actual = d.counters.clean_hours;
+         map.set(d.day, row);
+       }
+     });
+     (data.runtime_daily || []).forEach(r => {
+       const row = map.get(r.day) || { day: r.day, tasks: null,
+-                                      cleaned: null, wall: null, runtime: null };
++                                      cleaned: null, wall: null,
++                                      crossDay: false, runtime: null };
+       row.runtime = r.hours;
+       map.set(r.day, row);
+     });
+@@ -470,11 +471,11 @@
+     if (!days.length) { box.innerHTML = ''; return; }
+     box.innerHTML = `<div class="panel daily-panel">
+       <div class="group-title"><h2>每日任务时长（分钟）</h2><span>${days.length} 天</span></div>
+-      <table><thead><tr><th>日期</th><th>完成任务</th><th>任务报告清洁</th><th>实际清洁</th><th>任务耗时（墙钟）</th><th>运行时间</th></tr></thead>
+-      <tbody>${days.map(d => `<tr><td>${esc(d.day)}</td>
++      <table><thead><tr><th>日期</th><th>完成任务</th><th>任务报告清洁</th><th>实际清洁</th><th>任务耗时（墙钟）</th><th>运行时间${data.runtime_stale ? ' <span class="hint">AGV历史库未同步</span>' : ''}</th></tr></thead>
++      <tbody>${days.map(d => `<tr><td>${esc(d.day)}${d.crossDay ? ' <span class="badge amber" title="任务跨过零点，任务报告仍按开始日归集">跨夜</span>' : ''}</td>
+         <td>${d.tasks == null ? '<span class="muted">—</span>' : fmt(d.tasks)}</td>
+         <td>${d.cleaned == null ? '<span class="muted">—</span>' : `<b>${fmt(Math.round(d.cleaned / 60))}</b>`}</td>
+-        <td>${d.actual == null ? '<span class="muted">—</span>' : `<b>${fmt(Math.round(d.actual * 60))}</b>`}</td>
++        <td>${d.actual == null ? '<span class="muted">无日志</span>' : `<b>${fmt(Math.round(d.actual * 60))}</b>`}</td>
+         <td>${d.wall == null ? '<span class="muted">—</span>' : `<b>${fmt(Math.round(d.wall / 60))}</b>`}</td>
+         <td>${d.runtime == null ? '<span class="muted">—</span>' : `<b>${fmt(Math.round(d.runtime * 60))}</b>`}</td></tr>`).join('')}</tbody></table>
+     </div>`;
+diff --git a/tools/rebuild_task_history.py b/tools/rebuild_task_history.py
+new file mode 100644
+--- /dev/null
++++ b/tools/rebuild_task_history.py
+@@ -0,0 +1,135 @@
++#!/usr/bin/env python3
++"""Rebuild task history from final 62004 task reports.
++
++Use this once after deploying the task-upsert fix, so tasks whose reports were
++extended after their first collection are corrected.  The command is limited to
++the 62004 API; it does not read robot logs or write anything on the robot.
++
++Example:
++    ENDURANCE_DATA_DIR=/opt/endurance-test/data \
++      python3 tools/rebuild_task_history.py --sn 892 --sn 891
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import sys
++import time
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++
++from app import taskreport  # noqa: E402
++from app.collector import default_counters  # noqa: E402
++from app.metrics import day_start_ts  # noqa: E402
++from app.store import Store  # noqa: E402
++
++
++def _fetch_tasks(ip, start_ms):
++    try:
++        return taskreport.fetch_tasks(ip, start_ms)
++    except Exception:
++        time.sleep(3)
++        return taskreport.fetch_tasks(ip, start_ms)
++
++
++def rebuild_vehicle(store, vehicle, fetch_tasks=_fetch_tasks):
++    """Fetch every task for one vehicle and rebuild its task aggregates.
++
++    Returns a summary dict.  Network/API errors are returned in ``error`` rather
++    than raised so the all-vehicle command can continue with other robots.
++    """
++    sn = vehicle["sn"]
++    ip = (vehicle.get("ip") or "").strip()
++    if not ip:
++        return {"sn": sn, "error": "未填写设备 IP"}
++    start_ts = day_start_ts(vehicle.get("start_date") or "")
++    if start_ts is None:
++        start_ts = int(time.time()) - 7 * 86400
++
++    try:
++        reports = fetch_tasks(ip, start_ts * 1000)
++    except Exception as exc:
++        return {"sn": sn, "error": str(exc)[:200]}
++
++    stats = {"inserted": 0, "updated": 0, "unchanged": 0, "ignored": 0}
++    start_ms = start_ts * 1000
++    for report in sorted(reports, key=lambda r: int(r.get("start_time") or 0)):
++        m = taskreport.task_metrics(report)
++        if not m["task_id"] or m["start_ms"] < start_ms:
++            continue
++        status = store.sync_task_run(
++            m["task_id"], sn, m["start_ms"], m["end_ms"],
++            m["seconds"], m["area"], m["water_times"])
++        stats[status] = stats.get(status, 0) + 1
++
++    store.rebuild_task_daily(sn)
++    totals = store.task_totals(sn)
++
++    telemetry = store.get_telemetry(sn)
++    if telemetry:
++        counters = default_counters()
++        counters.update(telemetry.get("counters") or {})
++        counters.update({
++            "task_seconds": totals["task_seconds"],
++            "task_count": totals["task_count"],
++            "task_area": totals["task_area"],
++            "run_days": totals["run_days"],
++            "last_task_ts": totals["last_task_ts"],
++            "task_hours": totals["task_hours"],
++        })
++        store.save_telemetry(sn, counters,
++                             telemetry.get("cursors") or {},
++                             telemetry.get("error") or "")
++
++    return {
++        "sn": sn,
++        "reports": len(reports),
++        "task_count": totals["task_count"],
++        "task_hours": totals["task_hours"],
++        "telemetry_updated": bool(telemetry),
++        **stats,
++    }
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(
++        description="用 62004 最终任务报告重算任务历史（只写本地 endurance.db）")
++    parser.add_argument("--sn", action="append", dest="sns",
++                        help="只处理指定车号，可重复；默认全部车辆")
++    args = parser.parse_args(argv)
++
++    store = Store(Path(os.environ.get("ENDURANCE_DATA_DIR", ROOT / "data")))
++    try:
++        vehicles = store.list_vehicles()
++        if args.sns:
++            wanted = set(args.sns)
++            vehicles = [v for v in vehicles if v["sn"] in wanted]
++            missing = wanted - {v["sn"] for v in vehicles}
++            for sn in sorted(missing):
++                print(f"{sn}: 未登记，跳过")
++        if not vehicles:
++            print("没有可处理的车辆")
++            return 1
++        errors = 0
++        for vehicle in vehicles:
++            result = rebuild_vehicle(store, vehicle)
++            if result.get("error"):
++                errors += 1
++                print(f"{result['sn']}: 失败 - {result['error']}")
++                continue
++            print(
++                f"{result['sn']}: 报告 {result['reports']} 条，"
++                f"新增 {result['inserted']}、更新 {result['updated']}、"
++                f"未变 {result['unchanged']}、跳过 {result['ignored']}；"
++                f"最终 {result['task_count']} 条 / {result['task_hours']:.3f} h"
++                + ("" if result["telemetry_updated"]
++                   else "（无 telemetry，累计值由下次采集写入）"))
++        return 1 if errors else 0
++    finally:
++        store.close()
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/test_task_sync.py b/tests/test_task_sync.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_task_sync.py
+@@ -0,0 +1,168 @@
++import sys
++import tempfile
++import unittest
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++from unittest import mock
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(ROOT / "tools"))
++
++from app import metrics  # noqa: E402
++from app.collector import Collector, default_counters  # noqa: E402
++from app.store import Store  # noqa: E402
++import rebuild_task_history  # noqa: E402
++
++CST = timezone(timedelta(hours=8))
++
++
++def ms(y, mo, d, h=0, mi=0, s=0):
++    return int(datetime(y, mo, d, h, mi, s, tzinfo=CST).timestamp() * 1000)
++
++
++class TaskSyncTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.store = Store(Path(self.tmp.name))
++        self.store.save_vehicle("892", "T2RD", "10.200.104.92", "2026-12-04", "")
++
++    def tearDown(self):
++        self.store.close()
++        self.tmp.cleanup()
++
++    def test_task_is_updated_not_duplicated(self):
++        start, first_end = ms(2026, 12, 17, 9, 3), ms(2026, 12, 17, 9, 28)
++        final_end = ms(2026, 12, 17, 10, 43)
++        self.assertEqual(self.store.sync_task_run(
++            "task-1", "892", start, first_end, 360, 100, 0), "inserted")
++        self.assertEqual(self.store.sync_task_run(
++            "task-1", "892", start, final_end, 3684, 250, 1), "updated")
++        row = self.store.get_task_run("task-1")
++        self.assertEqual(row["end_ts"], final_end)
++        self.assertEqual(row["seconds"], 3684)
++        self.assertEqual(row["area"], 250)
++        totals = self.store.task_totals("892")
++        self.assertEqual(totals["task_count"], 1)
++        self.assertEqual(totals["run_days"], 1)
++        self.assertAlmostEqual(totals["task_seconds"], 3684)
++
++    def test_duplicate_and_other_vehicle_do_not_double_count(self):
++        start, end = ms(2026, 12, 17, 9, 3), ms(2026, 12, 17, 10, 43)
++        self.store.sync_task_run("task-1", "892", start, end, 3684, 250, 0)
++        self.assertEqual(self.store.sync_task_run(
++            "task-1", "892", start, end, 3684, 250, 0), "unchanged")
++        self.assertEqual(self.store.sync_task_run(
++            "task-1", "OTHER", start, end, 3684, 250, 0), "ignored")
++        totals = self.store.task_totals("892")
++        self.assertEqual(totals["task_count"], 1)
++        self.assertEqual(totals["task_seconds"], 3684)
++
++    def test_daily_task_fields_are_rebuilt_and_other_fields_kept(self):
++        self.store.add_daily("892", "2026-12-17", {
++            "task_hours": 0.1, "task_count": 1, "clean_hours": 4.75})
++        start, end = ms(2026, 12, 17, 9, 3), ms(2026, 12, 17, 10, 43)
++        self.store.sync_task_run("task-1", "892", start, end, 3684, 250, 0)
++        self.store.rebuild_task_daily("892")
++        day = self.store.get_daily("892", "2026-12-17")
++        self.assertEqual(day["task_count"], 1)
++        self.assertAlmostEqual(day["task_hours"], 3684 / 3600.0, places=4)
++        self.assertEqual(day["clean_hours"], 4.75)
++
++    def test_cross_day_task_marker(self):
++        self.store.sync_task_run(
++            "task-cross", "892", ms(2026, 12, 8, 15, 20, 38),
++            ms(2026, 12, 9, 14, 49, 25), 13986, 3106, 1)
++        rows = {r["day"]: r for r in self.store.task_daily("892")}
++        self.assertTrue(rows["2026-12-08"]["cross_day"])
++        self.assertNotIn("2026-12-09", rows)
++
++    def test_daily_days_can_return_complete_history(self):
++        for day in range(1, 11):
++            self.store.add_daily("892", f"2026-12-{day:02d}", {"clean_hours": 1})
++        self.assertEqual(len(self.store.daily_days("892", 3)), 3)
++        self.assertEqual(len(self.store.daily_days("892")), 10)
++
++    def test_runtime_stale_helper(self):
++        tasks = [{"day": "2026-12-17"}]
++        self.assertFalse(metrics.runtime_is_stale([], []))
++        self.assertTrue(metrics.runtime_is_stale(tasks, []))
++        self.assertTrue(metrics.runtime_is_stale(
++            tasks, [{"day": "2026-12-15"}]))
++        self.assertFalse(metrics.runtime_is_stale(
++            tasks, [{"day": "2026-12-17"}]))
++
++    def test_collector_refreshes_task_totals_after_report_grows(self):
++        start, first_end = ms(2026, 12, 17, 9, 3), ms(2026, 12, 17, 9, 28)
++        final_end = ms(2026, 12, 17, 10, 43)
++        reports = [{
++            "task_id": "task-1", "start_time": start, "end_time": first_end,
++            "cleaned_time": 360, "cleaned_area": 100,
++            "change_water_times": 0,
++        }]
++        status = {"power_switch": True, "shutdown_flag_bit": 0,
++                  "battery": 80, "vehicle_state": 301}
++        mc_result = {"starts": {}, "starts_by_day": {}, "clean_by_day": {},
++                     "vacuum_by_day": {}, "vacuum": {}, "clean_seconds": 0,
++                     "last_ts": start, "state": {}, "clean": {}}
++        odo_result = {"distance": 0, "distance_by_day": {},
++                      "last_ts": start, "pose": None}
++        collector = Collector(self.store, Path(self.tmp.name) / "missing.db")
++        with mock.patch("app.collector.taskreport.fetch_status",
++                        return_value=status), \
++             mock.patch("app.collector.taskreport.fetch_tasks",
++                        side_effect=lambda *args, **kwargs: list(reports)), \
++             mock.patch("app.collector.taskreport.fetch_msgs",
++                        return_value=[]), \
++             mock.patch("app.collector.robotlogs.scan_mcmesg",
++                        return_value=mc_result), \
++             mock.patch("app.collector.robotlogs.scan_odometry",
++                        return_value=odo_result):
++            collector.collect_vehicle(self.store.get_vehicle("892"))
++            reports[0] = {
++                "task_id": "task-1", "start_time": start, "end_time": final_end,
++                "cleaned_time": 3684, "cleaned_area": 250,
++                "change_water_times": 1,
++            }
++            collector.collect_vehicle(self.store.get_vehicle("892"))
++        telemetry = self.store.get_telemetry("892")
++        self.assertEqual(telemetry["counters"]["task_count"], 1)
++        self.assertEqual(telemetry["counters"]["task_seconds"], 3684)
++        self.assertEqual(self.store.task_totals("892")["task_count"], 1)
++        day = self.store.get_daily("892", "2026-12-17")
++        self.assertEqual(day["task_count"], 1)
++        self.assertAlmostEqual(day["task_hours"], 3684 / 3600.0, places=4)
++
++    def test_rebuild_tool_replaces_stale_task_and_telemetry(self):
++        start, first_end = ms(2026, 12, 17, 9, 3), ms(2026, 12, 17, 9, 28)
++        final_end = ms(2026, 12, 17, 10, 43)
++        self.store.sync_task_run(
++            "task-1", "892", start, first_end, 360, 100, 0)
++        counters = default_counters()
++        counters.update({"task_seconds": 360, "task_count": 1,
++                         "task_hours": 0.1})
++        self.store.save_telemetry("892", counters, {}, "")
++        self.store.add_daily("892", "2026-12-17", {
++            "task_hours": 0.1, "task_count": 1, "clean_hours": 1.0})
++
++        report = {
++            "task_id": "task-1", "start_time": start, "end_time": final_end,
++            "cleaned_time": 3684, "cleaned_area": 250,
++            "change_water_times": 0,
++        }
++        result = rebuild_task_history.rebuild_vehicle(
++            self.store, self.store.get_vehicle("892"),
++            fetch_tasks=lambda ip, start_ms: [report])
++        self.assertEqual(result["updated"], 1)
++        totals = self.store.task_totals("892")
++        self.assertEqual(totals["task_seconds"], 3684)
++        telemetry = self.store.get_telemetry("892")
++        self.assertEqual(telemetry["counters"]["task_count"], 1)
++        self.assertAlmostEqual(telemetry["counters"]["task_hours"], 1.023, 3)
++        day = self.store.get_daily("892", "2026-12-17")
++        self.assertAlmostEqual(day["task_hours"], 3684 / 3600.0, places=4)
++        self.assertEqual(day["clean_hours"], 1.0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/RELEASE_NOTES.md b/RELEASE_NOTES.md
+new file mode 100644
+--- /dev/null
++++ b/RELEASE_NOTES.md
+@@ -0,0 +1,59 @@
++# 2026-12-17 任务时长修复补丁
++
++基线：`xht1997-creat/endurance-test-dashboard` `main` 提交
++`01432a2c7046b9acfaedb5e23728cacf1c2c778b`。
++
++
++## 部署前额外核对
++
++线上 `/api/vehicles/892` 返回的 `daily` JSON 里有 `task_daily_allocation`、`task_daily_verification` 字段，但 GitHub `main` 的 `01432a2` 源码里没有对应逻辑，说明线上可能还有未推送的新版本。本包的补丁是基于 GitHub `main` 生成的；部署前请先和线上源码比对，不要直接整文件覆盖线上尚未入库的改动。
++
++## 本次改动
++
++1. 任务报告按 `task_id` 更新，不再只保留第一次入库版本。
++   - 采集器和 `tools/rebuild_task_history.py` 都会更新已有任务。
++   - 每日 `task_hours/task_count` 与顶部 `task_seconds/task_count/task_area/run_days` 从最终 `task_runs` 重算，不做第二次累加。
++   - 历史任务可由新工具从 62004 重拉并重算。
++2. 日表“实际清洁”不再只返回最近 7 条 `daily`，改为返回全部日期。
++3. “运行时间”落后于最新任务日期时，表头旁显示简短提示 `AGV历史库未同步`，不带日期。
++4. 跨夜任务仍按开始日归集，页面在对应日期旁显示 `跨夜` 标记。
++
++不包含：AGV 历史库上游修复；跨夜任务按自然日拆分；日志“实际清洁”和任务报告清洁的统计口径统一。
++
++## 部署前必须备份
++
++先停止服务或使用 SQLite backup API，备份：
++
++- `/opt/endurance-test/data/endurance.db`
++- 同时注意同目录的 `-wal`、`-shm` 文件
++
++不要只复制正在写入的主库文件。
++
++## 建议部署顺序
++
++1. 备份生产 `endurance.db`（及 WAL/SHM）。
++2. 用补丁文件 `PATCH.diff`，或用本包中的修改文件覆盖到应用目录。
++3. 先在服务器上跑测试：`python3 -m unittest discover -s tests -q`。
++4. 停止服务。
++5. 执行一次历史任务修正：
++
++   ```bash
++   sudo -u agv env ENDURANCE_DATA_DIR=/opt/endurance-test/data      /usr/bin/python3 /opt/endurance-test/app/tools/rebuild_task_history.py
++   # 只处理部分车辆可追加：--sn 892 --sn 891
++   ```
++
++   工具只调用 62004 的 GET 接口、只写本地 `endurance.db`；机器人离线时会跳过该车并返回非 0。
++6. 启动服务，检查车辆日表与顶部任务执行时长。
++
++## 本地验证
++
++- 全量单元测试：**48 项全部通过**。
++- 新增回归测试覆盖：任务 6 分钟→61 分钟更新、重复/异车不重复计数、每日重建、累计重算、跨夜标记、全部日期返回、运行时间过期提示、重建工具。
++- 用可访问的 866 真机做过临时库回放：最终代码完成 28 条报告重算（0.542 h / 4 个任务日），并通过该临时库的 API 验证了全量日期、跨夜字段和运行时间提示字段。
++- 891/892 开机后已完成真机回放（临时库，不写生产）：
++  - 891：48 条任务，最终 33.961 h；模拟旧值后重跑工具 1 条更新，再跑一次 48 条全部 unchanged；总量保持 48 条 / 33.961 h。
++  - 892：33 条任务，最终 32.368 h；模拟旧值后重跑工具 1 条更新，再跑一次 33 条全部 unchanged；总量保持 33 条 / 32.368 h。
++  - 两台接口均已验证 `daily_recent` 返回全部日期、`runtime_stale` 正常；892 的 12/08 跨夜标记正常，891 当前没有跨夜任务。
++  - 上述数字会随后续新任务继续增长。
++
++代码已提交到 GitHub `main`；未部署到生产服务器，也没有改动线上数据库。
